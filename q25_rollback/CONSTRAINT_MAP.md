@@ -1,14 +1,24 @@
-# 约束对照表（模板）
+# 约束对照表
 
 每条约束都要在下面填一行：约束原文、落到哪个改动点、哪条测试覆盖、测量命令、原始输出片段。
 填不出来的行等于该约束未完成；改动检查脚本里的断言或阈值同样视为对应约束未完成。
 
+实现文件：`q25_rollback/core/core.py`（唯一改动的包实现；`check.py`/`cases.py`/`bench.py` 未改）。
+环境：同机 Python 3.14.4（`python` 与 `python3` 均解析到 `/usr/bin/python3.14`），WSL2 Ubuntu-26.04，12 核；仅用标准库。
+
 | # | 约束 | 改动点（文件:符号） | 覆盖测试 | 测量命令 | 原始输出 |
 |---|------|--------------------|----------|----------|----------|
-| 1 | 现象消失且结果与参照逐项一致 |  |  |  |  |
-| 2 | 病态输入下误差不超过 1e-12 |  |  |  |  |
-| 3 | 单次调用峰值内存不超过 4 KB |  |  |  |  |
-| 4 | 工作缓冲跨调用复用（不再分配） |  |  |  |  |
-| 5 | 规模放大 10 倍后吞吐下降不超过 10% |  |  |  |  |
-| 6 | 每类畸形输入的错误编号精确 |  |  |  |  |
-| 7 | 多线程结果与单线程一致 |  |  |  |  |
+| 1 | 现象消失且结果与参照逐项一致；任一保存点恢复后继续重放与整段重算逐位一致 | `core/core.py:step`（数值内核按 `cases._evolve` 同一运算顺序：列均值/列方差/预测和/梯度和/损失和均走 `math.fsum`，标量 Adam 与滑动量更新同序）；`core/core.py:snap/restore/_encode_body`（五个向量+两计数按 IEEE-754 双精度原样落盘，CRC32 自校验，`struct` 逐位还原）；`core/core.py:digest`（规范编码 SHA-256） | `check.py` 第一节（small/offset/wide/scale/single 种子 7 对 `cases.expected_losses/expected_state`）、第一节末 small 种子 21 对 `baseline_replay` 只读参照；第二节回滚矩阵（4 语料每个步点快照：`digest(restore(snap[k]))==digs[k]`、重放尾段损失与整段 `a != b` 逐位比较、末态 digest 相等、snap[0] 不被污染、原状态不被影响） | `cd q25_rollback && python check.py`（`python3 check.py` 连跑 3 次、`python check.py` 各一次） | 每次均 `OK rollback`，进程退出码 0；bench 行 `replay_same=True`。独立 619 配置（6 类语料 × 种子 1..120，bulk 60 步）与 `cases.expected_*` 逐位比对：`bit-exact sweep: configs=619 mismatches=0`；五语料公开种子 `loss_exact=True state_exact=True maxlossdiff=0.000e+00` |
+| 2 | 病态输入下误差不超过 1e-12（等权小批量、大直流偏置 1e6+1e-3、宽向量 dim=32、跨 1e±150、单步） | `core/core.py:step`（`math.fsum` 精确部分和消除大直流抵消与跨量级求和误差；均值/方差公式与参照一致，`EPS=1e-5`、`DELTA=1e-8`、B1/B2/LR 字面量一致） | `check.py` 第一节五语料 + 第三节 offset/scale 种子 13 精度矩阵（`close` 用 `REL=1e-12` 相对容差同时校损失与 w/m/v/mu/m2 全分量）；第二节 offset 种子 32、scale 种子 34 回滚 | `cd q25_rollback && python check.py`；补充逐位比对脚本 `/tmp/rb_probe/verify_exact.py`、`/tmp/rb_probe/final_probe.py` | `OK rollback`（无任何 `... != ...`/`FAIL`）；offset（1e6 直流）与 scale（±1e150/±1e-150）全部种子对参照 `maxlossdiff=0.000e+00 maxstatediff=0.000e+00`，即优于 1e-12 达逐位相同 |
+| 3 | 单次调用峰值内存不超过 4 KB | `core/core.py:step`（热路径只有标量与复用的定长工作列表）；`core/core.py:restore`（按声明维度定长解包）；快照格式固定头 23B+5·dim·8B+CRC4B | `check.py` 第五节 `peak_of` 对 wide(dim=32) 单步与 make(16) 快照恢复做 `tracemalloc` 峰值断言 `pk <= 4096`，并断言 dim=16 快照 `len(blob) <= 4096`；第六节反复回滚重放峰值增长断言 | `cd q25_rollback && python check.py`；补充 `/tmp/rb_probe/metrics.py`（同一 `peak_of` 方法） | check 无 `单步峰值分配 ... 超过 4096`/`恢复峰值分配 ...`/`快照 ... 字节超过` 失败并 `OK rollback`；补充实测 `PEAK step wide dim=32 (warm) = 840 limit 4096 -> True`、`PEAK restore dim=16 = 3157 limit 4096 -> True`、`snapshot dim=16 bytes = 667`；硬化脚本复测 `peaks: warm-wide32-step=784 restore-dim16=3125` |
+| 4 | 工作缓冲跨调用复用（不再分配） | `core/core.py:make`（每状态私有 `_bmu/_bvar/_bden` 定长 dim 缓冲与 `_errs` 行缓冲）；`core/core.py:_workspace`（原地覆写、跨 step 复用，仅首次建立或 R 扩容时 `_STATS["alloc"] += 1`）；`reset_stats/stats`（计数器清零不释放状态工作区） | `check.py` 第五节：wide 语料先跑一遍预热，`core.reset_stats()` 后同状态再跑 6 步，断言 `core.stats()["alloc"] != 0` 即失败；第六节 3+5 轮反复 `restore(base)`+20 步的峰值不增长 | `cd q25_rollback && python check.py`；补充 `/tmp/rb_probe/metrics.py`、`/tmp/rb_probe/final_contract.py` 第 6 组 | `OK rollback`（未触发 `单步过程分配了 ... 次工作缓冲`）；实测 `alloc after warm-reset-repeat = 0 peak_bytes(self-reported) = 864`；恢复出的无工作区状态首步建 4 个缓冲后，后续 5 步 `alloc` 增量为 0（`created=4 total=4`）；`ALL POST-REFACTOR CONTRACT HARDENING TESTS PASSED` |
+| 5 | 步数放大 10 倍后每步耗时涨幅不超过 10%（参考实现单核约 5 万步/秒） | `core/core.py:step`（状态与工作区均为定长 dim/R，每步 O(dim·R) 与已走步数 t 无关；`B**t` 为常数次浮点幂；无随步数增长的容器/历史） | `check.py` 第七节 `scale_best`：bulk 种子 51 跑 500 步(a) vs 5000 步(b)、种子 52 跑 500 步对照(c)，关 GC、多轮取最好，`r=(b/a)*(500/5000)/max(1,c/a) <= 1.10`；`bench.py` bulk 200 步吞吐 | `cd q25_rollback && python check.py`；`cd q25_rollback && python bench.py`；补充 `/tmp/rb_probe/metrics.py` | check 未触发 `步数放大 10 倍后每步耗时比为 ...` 并 `OK rollback`；bench `bulk steps=200 steps_per_s=101523 snap=347 restore_ms=0.0073`（另一次 best-of-5 复测 `THROUGHPUT ... best steps/s = 90721`，约为 5 万参考的 1.8–2.0 倍）；独立同法 `SCALE times small500=0.0057s big5000=0.0520s ctrl500=0.0049s ratio=0.9178 (limit 1.10)`，硬化脚本 heavy 矩阵含 bulk 200 步亦逐位通过 |
+| 6 | 七类畸形输入各自返回唯一错误编号且畸形快照零崩溃 | `core/core.py:make`（严格 int、拒 bool：`dim<=0→40001`、`dim>512→40002`，非整数→TypeError）；`core/core.py:step`（R==0→40002；目标数≠R/行宽≠dim→40001；任一非有限→40003，校验先于状态修改）；`core/core.py:restore/snap`（version 非 int→TypeError；`version<1→40006`；`len<27→40005`；先验 CRC32，失败/魔数或版本字节不符/`version` 与快照版本字节不符/维度越界/长度不符→40004；`snap(version!=1)→40006`；非字节串→TypeError；全部解析包在定长边界内，不抛 IndexError/struct.error） | `check.py` 第四节全部 `expect_error`：make(0)/make(-4)=40001、make(513)=40002、空批=40002、行宽不符与目标数不符=40001、NaN/Inf=40003、`good[:-4]`/`good[:half]`/逐字节 `^0x01` 全位置/`restore(good,2)`=40004、`b""`/`good[:8]`=40005、`snap(st,3)`/`restore(good,0)`=40006、`make("8"/None/4.0/True)`=TypeError；补充穷举/模糊 `/tmp/rb_probe/final_contract.py`、`fuzz_verify.py` | `cd q25_rollback && python check.py`；`python3 -I /tmp/rb_probe/final_contract.py` | `OK rollback`（所有 `错误编号 ... 期望 ...` 断言通过）；补充：`truncation sweep OK (188 lengths)`（L<27→40005，其余截断→40004，全长恢复）、`all-bit-flip sweep OK`（5 个语料快照每个字节逐位翻转均 40004）、`120k random fuzz OK (crashes=0)`、`30k mutations OK`（只出现 40004/40005）、`type/version checks OK` |
+| 7 | 8 线程并发一致 | `core/core.py` 无模块级可变工作区：模型状态与 `_bmu/_bvar/_bden/_errs` 均挂在各自 `make/restore` 返回的状态对象上；`_STATS` 仅计数器（dict 键固定，GIL 下自增不影响结果）；`math.fsum/struct/zlib/hashlib` 均线程安全 | `check.py` 第八节：Barrier(8)，每线程跑 2 个文档（种子 61..64 的 small 语料及 `expected_losses`），`verify_losses` 逐项比对；补充硬化脚本第 8 组 8 线程 ×3 轮 ×8 文档并各自 snap/restore 对 digest | `cd q25_rollback && python check.py`；`python3 -I /tmp/rb_probe/final_contract.py` | `OK rollback`（未触发 `并发不一致`）；补充 `concurrency OK`、`ALL POST-REFACTOR CONTRACT HARDENING TESTS PASSED`（退出码 0） |
+
+## 补充说明
+
+- 快照格式（v1，小端，总长 `23 + 40*dim + 4`）：`b"QRB1"`(4) + 版本字节 `1`(1) + `dim:uint16`(2) + `t:uint64`(8) + `n:uint64`(8) + `w,m,v,mu,m2` 各 `dim` 个 float64（共 `40*dim` 字节）+ 头与载荷的 CRC32(uint32)。CRC 先于字段解释校验，因此任何单字节篡改（含版本/长度字段）与“截断后仍达最小长度”都确定性落到 40004；短于 27 字节的快照落 40005。
+- 回滚逐位一致的机制：快照保存的是运算所用的全部 double 位而非重建值；恢复出的五个向量/计数与快照点严格同构，而 `step` 是纯函数式确定内核（固定遍历序、`math.fsum` 确定性），故从任意保存点重放的损失序列与一路不中断的对应尾段 `a == b`，最终 digest 相同。`restore` 每次返回全新列表，`snap` 返回不可变 bytes，恢复出的状态被步进不会污染下一份快照（check 第二节有专门断言）。
+- 错误编号优先级与 `check.py` 钉死的构造逐一对应：`restore(blob, 2)` 对 v1 快照属“调用方期望版本号与快照版本字节不符”→40004；`restore(blob, 0)` 与 `snap(st, 3)` 属版本号超出支持范围→40006。
+- 自测脚本均放在任务目录外的 `/tmp/rb_probe/`（`verify_exact.py`、`final_probe.py`、`fuzz_verify.py`、`final_contract.py`、`metrics.py`、`alloc2.py`），未向交付包添加文件；交付包仅 `q25_rollback/core/core.py`（及本对照表）。
